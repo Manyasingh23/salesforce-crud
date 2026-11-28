@@ -48,40 +48,7 @@ public class SalesforceApiController {
 
     private boolean isValidId(String recordId) {
         return recordId != null
-                && recordId.matches("[a-zA-Z0-9]{15,18}");
-    }
-
-    @GetMapping("/objects")
-    public ResponseEntity<String> getObjects(
-            @RegisteredOAuth2AuthorizedClient("salesforce")
-            OAuth2AuthorizedClient client) {
-
-        String response = salesforceClient(client)
-                .get()
-                .uri(API_VERSION + "/sobjects/")
-                .retrieve()
-                .body(String.class);
-
-        return ResponseEntity.ok(response);
-    }
-
-    @GetMapping("/accounts")
-    public ResponseEntity<String> getAccounts(
-            @RegisteredOAuth2AuthorizedClient("salesforce")
-            OAuth2AuthorizedClient client) {
-
-        String response = salesforceClient(client)
-                .get()
-                .uri(uriBuilder -> uriBuilder
-                        .path(API_VERSION + "/query")
-                        .queryParam(
-                                "q",
-                                "SELECT Id, Name, Type, Industry FROM Account LIMIT 20")
-                        .build())
-                .retrieve()
-                .body(String.class);
-
-        return ResponseEntity.ok(response);
+                && recordId.matches("(?:[a-zA-Z0-9]{15}|[a-zA-Z0-9]{18})");
     }
 
     @GetMapping("/records/{objectName}")
@@ -103,7 +70,7 @@ public class SalesforceApiController {
         }
 
         String query = "SELECT FIELDS(ALL) FROM "
-                + objectName + " LIMIT " + limit
+                + objectName + " ORDER BY Id LIMIT " + limit
                 + " OFFSET " + offset;
 
         String response = salesforceClient(client)
@@ -136,6 +103,11 @@ public class SalesforceApiController {
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(recordData)
                 .exchange((request, response) -> {
+                    if (response.getStatusCode().isError()) {
+                        throw new org.springframework.web.client.RestClientResponseException(
+                            "Salesforce request failed", response.getStatusCode(), "", response.getHeaders(),
+                            response.getBody().readAllBytes(), StandardCharsets.UTF_8);
+                    }
                     String body = new String(
                             response.getBody().readAllBytes(),
                             StandardCharsets.UTF_8);
@@ -171,6 +143,11 @@ public class SalesforceApiController {
                 .contentType(MediaType.APPLICATION_JSON)
                 .body(recordData)
                 .exchange((request, response) -> {
+                    if (response.getStatusCode().isError()) {
+                        throw new org.springframework.web.client.RestClientResponseException(
+                            "Salesforce request failed", response.getStatusCode(), "", response.getHeaders(),
+                            response.getBody().readAllBytes(), StandardCharsets.UTF_8);
+                    }
                     String body = new String(
                             response.getBody().readAllBytes(),
                             StandardCharsets.UTF_8);
@@ -209,6 +186,11 @@ public class SalesforceApiController {
                 .uri(API_VERSION + "/sobjects/"
                         + objectName + "/" + recordId)
                 .exchange((request, response) -> {
+                    if (response.getStatusCode().isError()) {
+                        throw new org.springframework.web.client.RestClientResponseException(
+                            "Salesforce request failed", response.getStatusCode(), "", response.getHeaders(),
+                            response.getBody().readAllBytes(), StandardCharsets.UTF_8);
+                    }
                     String body = new String(
                             response.getBody().readAllBytes(),
                             StandardCharsets.UTF_8);
