@@ -115,6 +115,10 @@
             min-width: 0;
         }
         .form-actions { display: flex; gap: 10px; justify-content: end; }
+        .details { display: grid; grid-template-columns: minmax(120px, 35%) 1fr; margin: 0 0 18px; }
+        .details dt, .details dd { padding: 10px 0; border-bottom: 1px solid #e8edf3; margin: 0; font-size: 14px; }
+        .details dt { font-weight: bold; color: #53657d; padding-right: 12px; }
+        .details dd { overflow-wrap: anywhere; white-space: pre-wrap; }
         .hint { color: #64748b; font-size: 13px; }
 
         @media (max-width: 600px) {
@@ -129,11 +133,11 @@
 <body>
 <header>
     <h1>☁ Salesforce CRUD Manager</h1>
-   <form action="/logout" method="post" style="display:inline;">
-    <input type="hidden" name="_csrf" id="csrfToken">
-    <button type="submit" id="logoutButton">Logout</button>
-</form>
-</form>
+    <a href="/oauth2/authorization/salesforce" id="loginButton" class="hidden">Log in to Salesforce</a>
+    <form id="logoutForm" action="/logout" method="post" class="hidden" style="display:inline;">
+        <input type="hidden" name="_csrf" id="csrfToken">
+        <button type="submit" id="logoutButton">Logout</button>
+    </form>
 </header>
 
 <main>
@@ -186,6 +190,15 @@
     </form>
 </dialog>
 
+<dialog id="viewDialog">
+    <h2 id="viewTitle">Record Details</h2>
+    <dl id="viewDetails" class="details"></dl>
+    <div class="form-actions">
+        <button type="button" id="viewCloseButton" class="secondary">Close</button>
+        <button type="button" id="viewEditButton">Edit</button>
+    </div>
+</dialog>
+
 <script>
     const API = "/api/salesforce/records/";
     const objectSelect = document.getElementById("objectSelect");
@@ -195,6 +208,7 @@
     const loadMoreButton = document.getElementById("loadMoreButton");
     const searchInput = document.getElementById("searchInput");
     const dialog = document.getElementById("recordDialog");
+    const viewDialog = document.getElementById("viewDialog");
     const formFields = document.getElementById("formFields");
 
     const fieldConfig = {
@@ -250,6 +264,68 @@
     let loading = false;
     let hasMore = true;
     let editingId = null;
+    let authenticated = false;
+    let csrfToken = "";
+    let csrfHeaderName = "X-CSRF-TOKEN";
+    let requestGeneration = 0;
+    let activeLoad = null;
+    let mutationInProgress = false;
+
+    function updateControls() {
+        objectSelect.disabled = !authenticated || mutationInProgress;
+        searchInput.disabled = !authenticated;
+        document.getElementById("loadButton").disabled = !authenticated || loading || mutationInProgress;
+        document.getElementById("createButton").disabled = !authenticated || mutationInProgress;
+        loadMoreButton.disabled = !authenticated || loading || mutationInProgress;
+        document.getElementById("loginButton").classList.toggle("hidden", authenticated);
+        document.getElementById("logoutForm").classList.toggle("hidden", !authenticated);
+        document.getElementById("logoutButton").disabled = mutationInProgress;
+    }
+
+    function signedOut(message) {
+        authenticated = false;
+        csrfToken = "";
+        requestGeneration++;
+        activeLoad?.abort();
+        activeLoad = null;
+        loading = false;
+        records = [];
+        offset = 0;
+        hasMore = false;
+        editingId = null;
+        if (dialog.open) dialog.close();
+        if (viewDialog.open) viewDialog.close();
+        updateControls();
+        drawTable();
+        setStatus(message);
+    }
+
+    async function checkSession() {
+        updateControls();
+        setStatus("Checking Salesforce connection...");
+        try {
+            const session = await apiFetch("/api/session");
+            csrfToken = session.csrfToken;
+            csrfHeaderName = session.csrfHeaderName;
+            const input = document.getElementById("csrfToken");
+            input.name = session.csrfParameterName;
+            input.value = csrfToken;
+            authenticated = session.authenticated;
+            updateControls();
+            if (authenticated) {
+                await loadRecords(true);
+            } else {
+                const params = new URLSearchParams(window.location.search);
+                signedOut(params.has("loginError")
+                    ? "Salesforce login did not complete. Please try logging in again."
+                    : params.has("logout")
+                        ? "You are logged out of this app. Your Salesforce records have not been deleted."
+                        : "Log in to Salesforce to view and manage records.");
+            }
+        } catch (error) {
+            signedOut(error.message);
+        }
+    }
 
     function currentObject() {
         return objectSelect.value;
@@ -268,26 +344,37 @@
     }
 
     async function apiFetch(url, options = {}) {
-        const response = await fetch(url, {
-            credentials: "same-origin",
-            ...options,
-            headers: {
-                ...(options.body ? { "Content-Type": "application/json" } : {}),
-                ...(options.headers || {})
-            }
-        });
-
-        const text = await response.text();
-
-        if (response.redirected || text.trimStart().startsWith("<!DOCTYPE") ||
-            text.trimStart().startsWith("<html")) {
-            throw new Error("Salesforce login may have expired. Refresh the page and sign in again.");
+        let response;
+        try {
+            response = await fetch(url, {
+                credentials: "same-origin",
+                redirect: "error",
+                cache: "no-store",
+                ...options,
+                headers: {
+                    "Accept": "application/json",
+                    ...(options.body ? { "Content-Type": "application/json" } : {}),
+                    ...(!["GET", "HEAD"].includes(options.method || "GET") && csrfToken
+                        ? { [csrfHeaderName]: csrfToken } : {}),
+                    ...(options.headers || {})
+                }
+            });
+        } catch (error) {
+            if (error.name === "AbortError") throw error;
+            throw new Error("Cannot reach the app. Check your connection and try again; the server may be restarting.");
         }
-
+        const text = await response.text();
         let data;
         try { data = text ? JSON.parse(text) : {}; }
         catch { data = { message: text }; }
-
+        if (response.status === 401) {
+            const message = "Your session has ended. Log in to Salesforce again to continue.";
+            signedOut(message);
+            throw new Error(message);
+        }
+        if (response.redirected || /^\s*<(?:!doctype|html)/i.test(text)) {
+            throw new Error("The server returned a page instead of API data. Reload the app and sign in again.");
+        }
         if (!response.ok) {
             throw new Error(data[0]?.message || data.message || `Request failed (${response.status})`);
         }
@@ -312,7 +399,8 @@ if (!visibleRecords.length) {
         tableBody.innerHTML = "";
     } else {
         tableBody.innerHTML = `<tr><td colspan="${fields.length + 1}" class="empty">${
-            records.length ? "No matching records." : "No records found."
+            !authenticated ? "Log in to Salesforce to view records." :
+                records.length ? "No matching records." : "No records found."
         }</td></tr>`;
     }
 }
@@ -329,6 +417,11 @@ if (!visibleRecords.length) {
                 const actions = document.createElement("td");
                 actions.className = "actions";
 
+                const view = document.createElement("button");
+                view.className = "small secondary";
+                view.textContent = "View";
+                view.addEventListener("click", () => openViewDialog(record));
+
                 const edit = document.createElement("button");
                 edit.className = "small";
                 edit.textContent = "Edit";
@@ -339,7 +432,7 @@ if (!visibleRecords.length) {
                 remove.textContent = "Delete";
                 remove.addEventListener("click", () => deleteRecord(record));
 
-                actions.append(edit, remove);
+                actions.append(view, edit, remove);
                 row.appendChild(actions);
                 tableBody.appendChild(row);
             });
@@ -348,51 +441,56 @@ if (!visibleRecords.length) {
         document.getElementById("tableTitle").textContent =
             currentObject() + " Records (" + records.length + " loaded)";
 
-        loadMoreButton.classList.toggle("hidden", !hasMore);
+        loadMoreButton.classList.toggle("hidden", !authenticated || !hasMore);
     }
 
     
 async function loadRecords(reset = false) {
-    if (loading) return;
+    if (!authenticated || mutationInProgress) return;
     if (reset) {
+        requestGeneration++;
+        activeLoad?.abort();
+        activeLoad = null;
+        loading = false;
         records = [];
         offset = 0;
         hasMore = true;
     }
-    if (!hasMore) return;
-
+    if (loading || !hasMore) return;
+    const generation = requestGeneration;
+    const objectName = currentObject();
+    const controller = new AbortController();
+    activeLoad = controller;
     loading = true;
-    document.getElementById("loadButton").disabled = true;
-    loadMoreButton.disabled = true;
+    updateControls();
     setStatus("Loading records...");
-
-    if (reset) {
-        drawTable();
-    }
-
+    if (reset) drawTable();
     try {
-        const data = await apiFetch(
-            `${API}${currentObject()}?limit=20&offset=${offset}`
-        );
+        const data = await apiFetch(`${API}${objectName}?limit=20&offset=${offset}`, {
+            signal: controller.signal
+        });
+        if (generation !== requestGeneration || objectName !== currentObject()) return;
         const batch = data.records || [];
-
         records.push(...batch);
         offset += batch.length;
         hasMore = batch.length === 20;
-
-        drawTable();
         setStatus(`${records.length} record(s) loaded.`);
     } catch (error) {
-        setStatus(error.message, true);
+        if (error.name !== "AbortError" && generation === requestGeneration) {
+            setStatus(error.message, true);
+        }
     } finally {
-        loading = false;
-        document.getElementById("loadButton").disabled = false;
-        loadMoreButton.disabled = false;
+        if (generation === requestGeneration) {
+            activeLoad = null;
+            loading = false;
+            updateControls();
+            drawTable();
+        }
     }
 }
 
-
     function openCreateDialog() {
+        if (!authenticated || mutationInProgress) return;
         editingId = null;
         document.getElementById("dialogTitle").textContent = "Create " + currentObject();
         document.getElementById("saveButton").textContent = "Create Record";
@@ -401,11 +499,61 @@ async function loadRecords(reset = false) {
     }
 
     function openEditDialog(record) {
+        if (!authenticated || mutationInProgress) return;
         editingId = record.Id;
         document.getElementById("dialogTitle").textContent = "Edit " + currentObject();
         document.getElementById("saveButton").textContent = "Save Changes";
         buildForm(record);
         dialog.showModal();
+    }
+
+    const fieldLabels = {
+        Id: "Record ID", CaseNumber: "Case Number", Probability: "Probability (%)",
+        CreatedDate: "Created", LastModifiedDate: "Last Modified"
+    };
+
+    function recordName(record) {
+        return record.Name || record.Subject ||
+            [record.FirstName, record.LastName].filter(Boolean).join(" ") ||
+            record.CaseNumber || record.Id;
+    }
+
+    function formatValue(field, value) {
+        if (value === null || value === undefined || value === "") return "—";
+        if (/Date$/.test(field) && /T/.test(String(value))) {
+            const date = new Date(value);
+            if (!isNaN(date)) return date.toLocaleString();
+        }
+        return String(value);
+    }
+
+    function openViewDialog(record) {
+        if (!authenticated) return;
+        const objectName = currentObject();
+        const labels = Object.fromEntries(fieldConfig[objectName].map(([name, label]) => [name, label]));
+        const fields = [...new Set([
+            ...displayFields[objectName],
+            ...fieldConfig[objectName].map(([name]) => name),
+            "Id", "CreatedDate", "LastModifiedDate"
+        ])];
+
+        document.getElementById("viewTitle").textContent = `${objectName}: ${recordName(record)}`;
+        const details = document.getElementById("viewDetails");
+        details.innerHTML = "";
+        fields.forEach(field => {
+            const term = document.createElement("dt");
+            term.textContent = labels[field] || fieldLabels[field] || field;
+            const value = document.createElement("dd");
+            value.textContent = formatValue(field, record[field]);
+            details.append(term, value);
+        });
+
+        document.getElementById("viewEditButton").onclick = () => {
+            viewDialog.close();
+            openEditDialog(record);
+        };
+        document.getElementById("viewEditButton").disabled = mutationInProgress;
+        viewDialog.showModal();
     }
 
     function buildForm(record) {
@@ -445,6 +593,9 @@ async function loadRecords(reset = false) {
 
     document.getElementById("recordForm").addEventListener("submit", async event => {
         event.preventDefault();
+        if (!authenticated || mutationInProgress) return;
+        mutationInProgress = true;
+        updateControls();
 
         const payload = {};
         new FormData(event.currentTarget).forEach((value, key) => {
@@ -472,40 +623,58 @@ async function loadRecords(reset = false) {
 
             dialog.close();
             setStatus("Record saved successfully.");
+            mutationInProgress = false;
             await loadRecords(true);
         } catch (error) {
             setStatus(error.message, true);
         } finally {
+            mutationInProgress = false;
             saveButton.disabled = false;
+            updateControls();
         }
     });
 
     async function deleteRecord(record) {
-        const name = record.Name || record.Subject ||
-            [record.FirstName, record.LastName].filter(Boolean).join(" ") ||
-            record.CaseNumber || record.Id;
+        if (!authenticated || mutationInProgress) return;
+        const name = recordName(record);
 
         if (!confirm(`Delete "${name}"? This action cannot be undone.`)) return;
 
+        mutationInProgress = true;
+        updateControls();
+        const generation = ++requestGeneration;
+        activeLoad?.abort();
+        activeLoad = null;
+        loading = false;
         try {
             await apiFetch(`${API}${currentObject()}/${encodeURIComponent(record.Id)}`, {
                 method: "DELETE"
             });
-            records = records.filter(item => item.Id !== record.Id);
-            drawTable();
-            setStatus("Record deleted successfully.");
+            if (authenticated && generation === requestGeneration) {
+                records = records.filter(item => item.Id !== record.Id);
+                offset = Math.max(0, offset - 1);
+                drawTable();
+                setStatus("Record deleted successfully.");
+            }
         } catch (error) {
             setStatus(error.message, true);
+        } finally {
+            mutationInProgress = false;
+            updateControls();
         }
     }
 
     document.getElementById("loadButton").addEventListener("click", () => loadRecords(true));
     document.getElementById("createButton").addEventListener("click", openCreateDialog);
     document.getElementById("cancelButton").addEventListener("click", () => dialog.close());
+    document.getElementById("viewCloseButton").addEventListener("click", () => viewDialog.close());
     loadMoreButton.addEventListener("click", () => loadRecords());
     searchInput.addEventListener("input", drawTable);
 
     objectSelect.addEventListener("change", () => {
+        if (dialog.open) dialog.close();
+        if (viewDialog.open) viewDialog.close();
+        editingId = null;
         searchInput.value = "";
         loadRecords(true);
     });
@@ -523,7 +692,19 @@ async function loadRecords(reset = false) {
         }
     });
 
-    loadRecords(true);
+    document.getElementById("logoutForm").addEventListener("submit", () => {
+        // Full-page POST: logout's redirect is browser navigation, never a fetch.
+        requestGeneration++;
+        activeLoad?.abort();
+        document.getElementById("logoutButton").disabled = true;
+        setStatus("Logging out...");
+    });
+
+    // Recheck session before showing a page restored from the back/forward cache.
+    window.addEventListener("pageshow", event => {
+        if (event.persisted) checkSession();
+    });
+    checkSession();
 </script>
 </body>
 </html>
