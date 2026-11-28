@@ -41,3 +41,5 @@ application-local.yml
 
 # macOS
 .DS_Store
+# Optional browser tests
+node_modules/
